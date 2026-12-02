@@ -1,0 +1,190 @@
+name: Release prisme
+
+# Fabrique les installateurs Mac (.pkg) et Windows (.exe) à partir du dépôt privé dranerrr/prisme,
+# les vérifie (tests de prisme, courbe affichée contre son rendu, pluginval, auval),
+# puis les publie dans les Releases de ce dépôt public (minutes GitHub Actions gratuites).
+# Lancer : onglet Actions → « Release prisme » → Run workflow, ou modifier le fichier RELEASE.
+# Secret requis : PRISME_SOURCE_TOKEN (jeton fine-grained, lecture seule du contenu de dranerrr/prisme).
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "branche, étiquette ou commit de dranerrr/prisme"
+        default: main
+        required: true
+  push:
+    branches: [main]
+    paths: [RELEASE]
+
+permissions:
+  contents: write
+
+env:
+  SOURCE_REPO: dranerrr/prisme
+  SOURCE_REF: ${{ inputs.ref || 'main' }}
+  PLUGINVAL_VERSION: v1.0.4
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS,   os: macos-latest, pv: pluginval_macOS.zip,   pvbin: pluginval.app/Contents/MacOS/pluginval }
+          - { name: Windows, os: windows-2022, pv: pluginval_Windows.zip, pvbin: pluginval.exe }
+
+    steps:
+      - name: Sources (dépôt privé)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_REF }}
+          token: ${{ secrets.PRISME_SOURCE_TOKEN }}
+
+      - name: Outils macOS
+        if: runner.os == 'macOS'
+        run: brew install ninja
+
+      - name: WebView2 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Register-PackageSource -Name nugetRepository -Location https://www.nuget.org/api/v2 -ProviderName NuGet -Force -ErrorAction SilentlyContinue
+          Install-Package Microsoft.Web.WebView2 -Scope CurrentUser -RequiredVersion 1.0.1901.177 -Source nugetRepository -Force
+
+      - name: Cache des dépendances (JUCE, CLAP)
+        uses: actions/cache@v4
+        with:
+          path: build/_deps
+          key: deps-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Configuration
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          else
+            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DPRISME_BUILD_LAB=ON -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+          fi
+
+      - name: Compilation
+        run: cmake --build build --config Release --parallel 4
+
+      - name: Tests (PrismeLab test, courbe affichée contre son rendu, épreuve d'hôte)
+        if: runner.os == 'macOS'
+        run: |
+          build/PrismeLab_artefacts/Release/PrismeLab test
+          node scripts/curvecheck.js 120 build/PrismeLab_artefacts/Release/PrismeLab
+          build/PrismeLab_artefacts/Release/PrismeLab host build/Prisme_artefacts/Release/VST3/prisme.vst3
+
+      - name: Validation (pluginval)
+        # résultat visible ici ; n'empêche pas la publication
+        continue-on-error: true
+        shell: bash
+        run: |
+          curl -fsSL -o pv.zip "https://github.com/Tracktion/pluginval/releases/download/${PLUGINVAL_VERSION}/${{ matrix.pv }}"
+          unzip -q pv.zip -d pv
+          PV="pv/${{ matrix.pvbin }}"; chmod +x "$PV" || true
+          "$PV" --strictness-level 10 --skip-gui-tests --validate-in-process build/Prisme_artefacts/Release/VST3/prisme.vst3
+
+      - name: Validation Audio Unit (auval)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        run: |
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R build/Prisme_artefacts/Release/AU/prisme.component ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar || true
+          auval -v aufx Prsm Drnn
+
+      - name: Version
+        id: v
+        shell: bash
+        run: echo "version=$(sed -n 's/^project(Prisme VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: Installateur macOS (.pkg)
+        if: runner.os == 'macOS'
+        run: |
+          set -o pipefail
+          chmod +x scripts/make_mac_pkg.sh
+          PKG=$(scripts/make_mac_pkg.sh build/Prisme_artefacts/Release dist | tail -1)
+          test -f "$PKG" || { echo "installateur manquant"; exit 1; }
+          ditto -c -k --keepParent build/Prisme_artefacts/Release/Standalone/prisme.app "dist/prisme-${{ steps.v.outputs.version }}-macOS-app.zip"
+
+      - name: Installateur Windows (.exe)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          # installeur officiel de Microsoft WebView2 (lancé à l'installation seulement s'il manque) ;
+          # on vérifie qu'il est bien signé par Microsoft avant de l'embarquer
+          Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/p/?LinkId=2124703" -OutFile installer\MicrosoftEdgeWebview2Setup.exe
+          $sig = Get-AuthenticodeSignature installer\MicrosoftEdgeWebview2Setup.exe
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft Corporation') { Write-Error "WebView2 : signature invalide"; exit 1 }
+          & $iscc /DVersion=${{ steps.v.outputs.version }} "/DArtefacts=$PWD\build\Prisme_artefacts\Release" /Odist installer\windows.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not (Test-Path "dist\prisme-${{ steps.v.outputs.version }}-Windows.exe")) { exit 1 }
+
+      - name: Notes de version
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          # la section du CHANGELOG qui correspond à cette version
+          V="${{ steps.v.outputs.version }}"
+          awk -v v="## $V " 'index($0,v)==1{f=1;next} /^## /{if(f)exit} f' CHANGELOG.md > notes.md
+          echo "$V" > version.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prisme-${{ matrix.name }}
+          path: |
+            dist/*
+            notes.md
+            version.txt
+          if-no-files-found: ignore
+
+  release:
+    name: Release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: out, merge-multiple: true }
+      - name: Préparation
+        id: v
+        run: |
+          V=$(cat out/version.txt)
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          find out -type f
+          cat > body.md <<EOF
+          ## installer prisme $V
+
+          | | fichier | installation |
+          |---|---|---|
+          | **Mac** (Apple Silicon et Intel, macOS 11+) | \`prisme-$V-macOS.pkg\` | double-clic → Continuer → Installer. Si macOS bloque : Réglages Système → Confidentialité et sécurité → « Ouvrir quand même » |
+          | **Windows** 10/11 (64 bits) | \`prisme-$V-Windows.exe\` | double-clic → Suivant → Installer. Si Windows affiche « Windows a protégé votre ordinateur » : Informations complémentaires → Exécuter quand même |
+
+          Ensuite, dans **Ableton** : Réglages → Plug-ins → active les VST3 système → **Rescanner** (sur Mac : Option + Rescanner). prisme est rangé sous **drann**.
+
+          \`prisme-$V-macOS-app.zip\` : l'application autonome Mac (facultatif).
+
+          ---
+
+          EOF
+          cat out/notes.md >> body.md
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.v.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: prisme ${{ steps.v.outputs.version }}
+          make_latest: true
+          files: |
+            out/**/*.pkg
+            out/**/*.exe
+            out/**/*.zip
+          fail_on_unmatched_files: true
+          body_path: body.md
