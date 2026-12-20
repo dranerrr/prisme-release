@@ -85,7 +85,8 @@ jobs:
         shell: bash
         run: |
           curl -fsSL -o pv.zip "https://github.com/Tracktion/pluginval/releases/download/${PLUGINVAL_VERSION}/${{ matrix.pv }}"
-          unzip -q pv.zip -d pv
+          # (pas d'unzip dans le bash des machines Windows de GitHub : PowerShell y décompresse)
+          if command -v unzip >/dev/null; then unzip -q pv.zip -d pv; else powershell -NoProfile -Command "Expand-Archive pv.zip -DestinationPath pv -Force"; fi
           PV="pv/${{ matrix.pvbin }}"; chmod +x "$PV" || true
           "$PV" --strictness-level 10 --skip-gui-tests --validate-in-process build/Prisme_artefacts/Release/VST3/prisme.vst3
 

@@ -1,0 +1,95 @@
+name: Vérifier les installateurs publiés
+
+# Télécharge les installateurs d'une release, les installe comme le ferait quelqu'un sur son ordinateur, puis valide
+# les plugins installés : pluginval au niveau maximal (10) sur Mac et Windows, auval sur Mac, et la désinstallation
+# sous Windows. Rien n'est publié. Se lance tout seul après chaque « Release prisme » réussie, ou à la main :
+# onglet Actions → « Vérifier les installateurs publiés » → Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "étiquette de la release (vide : la dernière)"
+        required: false
+        default: ""
+  workflow_run:
+    workflows: ["Release prisme"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+env:
+  PLUGINVAL_VERSION: v1.0.4
+
+jobs:
+  verify:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS,   os: macos-latest, pattern: "*-macOS.pkg" }
+          - { name: Windows, os: windows-2022, pattern: "*-Windows.exe" }
+    steps:
+      - name: Téléchargement de l'installateur
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          mkdir -p dl
+          if [ -n "$TAG" ]; then gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "${{ matrix.pattern }}" -D dl
+          else gh release download -R "$GITHUB_REPOSITORY" -p "${{ matrix.pattern }}" -D dl; fi
+          ls -la dl
+
+      - name: Installation (Mac)
+        if: runner.os == 'macOS'
+        run: |
+          sudo installer -pkg dl/*.pkg -target /
+          ls -d /Library/Audio/Plug-Ins/VST3/prisme.vst3 /Library/Audio/Plug-Ins/Components/prisme.component /Library/Audio/Plug-Ins/CLAP/prisme.clap
+
+      - name: Installation (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem dl\*.exe | Select-Object -First 1).FullName
+          $p = Start-Process -FilePath $exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Write-Error "installateur : code $($p.ExitCode)"; exit 1 }
+          foreach ($f in "$env:CommonProgramFiles\VST3\prisme.vst3", "$env:CommonProgramFiles\CLAP\prisme.clap", "$env:ProgramFiles\prisme\prisme.exe") {
+            if (-not (Test-Path $f)) { Write-Error "absent après installation : $f"; exit 1 }
+            Write-Output "installé : $f"
+          }
+
+      - name: pluginval (Mac, VST3 installé)
+        if: runner.os == 'macOS'
+        run: |
+          curl -fsSL -o pv.zip "https://github.com/Tracktion/pluginval/releases/download/${PLUGINVAL_VERSION}/pluginval_macOS.zip"
+          unzip -q pv.zip -d pv
+          pv/pluginval.app/Contents/MacOS/pluginval --strictness-level 10 --skip-gui-tests --validate-in-process /Library/Audio/Plug-Ins/VST3/prisme.vst3
+
+      - name: auval (Mac, Audio Unit installée)
+        if: runner.os == 'macOS'
+        run: |
+          killall -9 AudioComponentRegistrar || true
+          auval -v aufx Prsm Drnn
+
+      - name: pluginval (Windows, VST3 installé)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/Tracktion/pluginval/releases/download/$env:PLUGINVAL_VERSION/pluginval_Windows.zip" -OutFile pv.zip
+          Expand-Archive pv.zip -DestinationPath pv -Force
+          & pv\pluginval.exe --strictness-level 10 --skip-gui-tests --validate-in-process "$env:CommonProgramFiles\VST3\prisme.vst3"
+          if ($LASTEXITCODE -ne 0) { Write-Error "pluginval : échec ($LASTEXITCODE)"; exit 1 }
+
+      - name: Désinstallation (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $u = Get-ChildItem "$env:ProgramFiles\prisme\unins*.exe" | Select-Object -First 1
+          $p = Start-Process -FilePath $u.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+          Start-Sleep -Seconds 3
+          if (Test-Path "$env:CommonProgramFiles\VST3\prisme.vst3") { Write-Error "le VST3 est resté après désinstallation"; exit 1 }
+          Write-Output "désinstallation propre (code $($p.ExitCode))"
