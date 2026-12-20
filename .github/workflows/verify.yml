@@ -81,8 +81,11 @@ jobs:
         run: |
           Invoke-WebRequest -Uri "https://github.com/Tracktion/pluginval/releases/download/$env:PLUGINVAL_VERSION/pluginval_Windows.zip" -OutFile pv.zip
           Expand-Archive pv.zip -DestinationPath pv -Force
-          & pv\pluginval.exe --strictness-level 10 --skip-gui-tests --validate-in-process "$env:CommonProgramFiles\VST3\prisme.vst3"
-          if ($LASTEXITCODE -ne 0) { Write-Error "pluginval : échec ($LASTEXITCODE)"; exit 1 }
+          # pluginval.exe est une application fenêtrée : PowerShell ne l'attend pas d'office, Start-Process -Wait si
+          $vst3 = "$env:CommonProgramFiles\VST3\prisme.vst3"
+          $p = Start-Process -FilePath "pv\pluginval.exe" -ArgumentList '--strictness-level', '10', '--skip-gui-tests', '--validate-in-process', "`"$vst3`"" -NoNewWindow -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Write-Error "pluginval : échec (code $($p.ExitCode))"; exit 1 }
+          Write-Output "pluginval : réussi (code 0)"
 
       - name: Désinstallation (Windows)
         if: runner.os == 'Windows'
